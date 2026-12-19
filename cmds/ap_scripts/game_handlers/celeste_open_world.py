@@ -8,6 +8,7 @@ against this handler.
 from __future__ import annotations
 
 import logging
+import math
 
 from cmds.ap_scripts.game_handlers import PROTOCOL_VERSION
 
@@ -29,7 +30,7 @@ class CelesteOpenWorldHandler:
         game_name = player.game
         if item == 'Strawberry':
             total = settings['Total Strawberries']
-            required = round(total * (settings['Strawberries Required Percentage'] / 100))
+            required = math.floor(total * (settings['Strawberries Required Percentage'] / 100))
             return f'{item} *({count}/{required})*'
         if item.startswith('The Summit A - Gem'):
             total = 6
