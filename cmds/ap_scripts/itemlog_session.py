@@ -242,6 +242,7 @@ class ItemLogSession:
         self.ws_snapshot: Optional[dict] = None
         self.ws_json_types: dict = {}
         self.ws_bounces = 0
+        self._last_deathlink_time = None
         self.ws_checked: dict = {}  # player name -> set of location ids the WS says are checked
         self._ws_players: dict = {}  # slot -> player name (from the Connected packet)
         self._ws_me: Optional[str] = None  # the player we are attached to (our slot)
@@ -486,11 +487,37 @@ class ItemLogSession:
                 logger.debug(f"Websocket PrintJSON[{ptype}]: {text[:140]}")
         elif cmd == "Bounced":
             self.ws_bounces += 1
-            logger.info(f"Websocket Bounced {pkt.get('tags')}: {str(pkt.get('data'))[:200]}")
+            tags = pkt.get("tags") or []
+            data = pkt.get("data") or {}
+            if "DeathLink" in tags:
+                self._handle_deathlink(data)
+            elif data:
+                logger.info(f"Websocket Bounced {tags}: {str(data)[:200]}")
+            else:
+                # CommonClient's 100s keepalive: {"cmd": "Bounce", "slots": [slot]} with no data
+                logger.debug(f"Websocket Bounced {tags} (no data)")
         elif cmd == "ConnectionRefused":
             logger.error(f"Websocket connection refused: {pkt.get('errors')}")
         else:
             logger.debug(f"Websocket packet {cmd}: {json.dumps(pkt)[:200]}")
+
+    def _handle_deathlink(self, data: dict) -> None:
+        """A DeathLink bounce: {time, source, cause} - deaths never show in the room log."""
+        when = data.get("time")
+        if when is not None and when == self._last_deathlink_time:
+            return
+        self._last_deathlink_time = when
+        source = data.get("source") or "someone"
+        cause = (data.get("cause") or "").strip()
+        logger.info(f"[DeathLink] {source}: {cause or '(no cause given)'}")
+        if cause.startswith(source):
+            # e.g. "Splatoonic was defeated by an envoy." - the cause already names the player
+            text = f"\U0001f480 **{source}**{cause[len(source):]}"
+        else:
+            text = f"\U0001f480 **{source}** died" + (f": {cause}" if cause else " (DeathLink)")
+        with self._ws_process_lock:
+            self.message_buffer.append(text)
+            self._flush_message_buffer()
 
     def _apply_ws_checked(self, player_name: str) -> None:
         """Mark locations the websocket reports as checked (id -> name via id_maps).

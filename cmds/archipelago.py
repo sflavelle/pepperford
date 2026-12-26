@@ -2215,6 +2215,12 @@ class Archipelago(commands.GroupCog, group_name="archipelago"):
                             serve_http=True,
                             api_token=itemlog_api_headers().get("Authorization", "")
                             .removeprefix("Bearer ") or None,
+                            # websocket options: from_env reads these from the same entry,
+                            # the in-process path has to pass them itself
+                            websocket=cfg["bot"]["archipelago"].get("itemlog_websocket", True),
+                            ws_player=log.get("player"),
+                            ws_tags=log.get("tags"),
+                            ws_password=log.get("password"),
                         )
                         configure_logging(session)
                         session.start()
