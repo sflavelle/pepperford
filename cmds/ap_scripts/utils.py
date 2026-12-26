@@ -99,6 +99,31 @@ class Game(dict):
     # Store it in the Game class to keep duplicate instances minimal
     item_instance_cache = {}
 
+    def __init__(self):
+        # These used to be class attributes only: fine for the one itemlog-per-process
+        # world, but every Game() instance shared the same dicts/sets. Two sessions in
+        # one process (itemlog_in_process) would share players, spoiler_log, spheres...
+        super().__init__()
+        self.hostname = None
+        self.seed = None
+        self.room_id = None
+        self.tracker_id = None
+        self.version_generator = None
+        self.version_server = None
+        self.running = False
+        self.has_spoiler = False
+        self.world_settings = {}
+        self.spoiler_log = {}
+        self.players = {}
+        self.spheres = {}
+        self.current_sphere = 1
+        self.collected_locations = 0
+        self.total_locations = 0
+        self.collection_percentage = 0.0
+        self.milestones = set()
+        self.start_timestamp = None
+        self.item_instance_cache = {}
+
     def init_db(self):
         cursor = sqlcon.cursor()
 
@@ -747,6 +772,20 @@ class Player(dict):
         self.collected = False
         self.milestones = set()
         self.stats = Player.PlayerState()
+        # mutable per-player state that used to live only on the class (shared by every
+        # Player instance, and so by every player in a seed and every session)
+        self.spoilers = {"items": [], "locations": {}}
+        self.spheres = {}
+        self.tags = []
+        self.slot_data = {}
+        self.upload_data = {}
+        self.current_sphere = 1
+        self.online = False
+        self.last_online = None
+        self.collected_locations = 0
+        self.total_locations = 0
+        self.collection_percentage = 0.0
+        self.finished_percentage = 0.0
 
     def __str__(self):
         return self.name
