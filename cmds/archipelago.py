@@ -27,6 +27,11 @@ from discord.ext.commands._types import BotT
 from psycopg2.extras import Json as psql_json
 from tabulate import tabulate
 
+from cmds.ap_scripts.itemlog_session import (
+    ItemLogSession,
+    configure_logging,
+    connect_db,
+)
 from cmds.ap_scripts.requirements import format_requirements, normalise
 
 # from cmds.ap_scripts.archilogger import ItemLog
@@ -53,6 +58,13 @@ try:
 except psql.OperationalError:
     # TODO Disable commands that need SQL connectivity
     sqlcon = False
+
+
+def itemlog_api_headers() -> dict:
+    """Authorization header for the itemlog HTTP API (empty when no token is configured)."""
+    arch = (cfg or {}).get("bot", {}).get("archipelago", {}) or {}
+    token = arch.get("itemlog_api_token")
+    return {"Authorization": f"Bearer {token}"} if token else {}
 
 
 def join_words(words):
@@ -590,6 +602,7 @@ class Archipelago(commands.GroupCog, group_name="archipelago"):
                 try:
                     resp = requests.get(
                         f"http://localhost:{port}/refreshclassifications",
+                        headers=itemlog_api_headers(),
                         params={"game": game},
                         timeout=3,
                     )
@@ -653,6 +666,7 @@ class Archipelago(commands.GroupCog, group_name="archipelago"):
                 try:
                     resp = requests.get(
                         f"http://localhost:{port}/refreshclassifications",
+                        headers=itemlog_api_headers(),
                         params={"game": game},
                         timeout=3,
                     )
@@ -706,6 +720,7 @@ class Archipelago(commands.GroupCog, group_name="archipelago"):
                     try:
                         resp = requests.get(
                             f"http://localhost:{port}/refreshclassifications",
+                            headers=itemlog_api_headers(),
                             params={"game": game, "item": item},
                             timeout=3,
                         )
@@ -1415,7 +1430,8 @@ class Archipelago(commands.GroupCog, group_name="archipelago"):
 
         try:
             game_table = requests.get(
-                f"http://localhost:{api_port}/inspectgame", timeout=10
+                f"http://localhost:{api_port}/inspectgame", timeout=10,
+                headers=itemlog_api_headers(),
             ).json()
         except ConnectionError:
             return await newpost.edit(
@@ -1585,7 +1601,8 @@ class Archipelago(commands.GroupCog, group_name="archipelago"):
 
         try:
             game_table = requests.get(
-                f"http://localhost:{api_port}/inspectgame", timeout=10
+                f"http://localhost:{api_port}/inspectgame", timeout=10,
+                headers=itemlog_api_headers(),
             ).json()
         except (
             ConnectionError
@@ -1866,7 +1883,8 @@ class Archipelago(commands.GroupCog, group_name="archipelago"):
         # Get the game table
         try:
             game_table = requests.get(
-                f"http://localhost:{api_port}/inspectgame", timeout=10
+                f"http://localhost:{api_port}/inspectgame", timeout=10,
+                headers=itemlog_api_headers(),
             ).json()
         except (
             ConnectionError
@@ -2037,7 +2055,8 @@ class Archipelago(commands.GroupCog, group_name="archipelago"):
             )
 
         game_table = requests.get(
-            f"http://localhost:{api_port}/inspectgame", timeout=10
+            f"http://localhost:{api_port}/inspectgame", timeout=10,
+            headers=itemlog_api_headers(),
         ).json()
 
         if not game_table:
@@ -2073,7 +2092,7 @@ class Archipelago(commands.GroupCog, group_name="archipelago"):
                     up_request = requests.post(
                         f"http://localhost:{api_port}/upload_data/{slot}",
                         json=upload_json,
-                        headers={"Content-Type": "application/json"},
+                        headers={**itemlog_api_headers(), "Content-Type": "application/json"},
                     )
                     if up_request.status_code == 200:
                         return await newpost.edit(content=f"✓ {up_request.text}")
@@ -2167,10 +2186,51 @@ class Archipelago(commands.GroupCog, group_name="archipelago"):
 
         # Run itemlogs if any are configured
         if len(cfg["bot"]["archipelago"]["itemlogs"]) > 0:
-            logger.info("Starting saved itemlog processes.")
+            itemlog_in_process = bool(
+                cfg["bot"]["archipelago"].get("itemlog_in_process", False)
+            )
+            logger.info(
+                "Starting saved itemlogs in-process."
+                if itemlog_in_process
+                else "Starting saved itemlog processes."
+            )
             for log in cfg["bot"]["archipelago"]["itemlogs"]:
                 logger.info(f"Starting itemlog for guild ID {log['guild']}")
                 # logger.info(f"Info: {json.dumps(log)}")
+
+                if itemlog_in_process:
+                    # Own the session here instead of spawning ap_itemlog.py. Its watch /
+                    # release / collect loops run in threads and its webview in its own
+                    # thread, so the existing HTTP callers (flask_port) keep working.
+                    try:
+                        session = ItemLogSession(
+                            log_url=log["log_url"],
+                            session_cookie=log["session_cookie"],
+                            spoiler_url=log["spoiler_url"] if log["spoiler_url"] else None,
+                            webhook_urls=log["webhooks"],
+                            msg_webhooks=log["msghooks"],
+                            meta_webhook=log["meta_webhook"] if "meta_webhook" in log else None,
+                            cfg=cfg,
+                            sqlcon=connect_db(cfg) if cfg else None,
+                            serve_http=True,
+                            api_token=itemlog_api_headers().get("Authorization", "")
+                            .removeprefix("Bearer ") or None,
+                        )
+                        configure_logging(session)
+                        session.start()
+                        self.ctx.extras.setdefault("itemlog_sessions", {})[
+                            log["guild"]
+                        ] = session
+                        self.ctx.procs["archipelago"][log["guild"]] = session
+                        logger.info(
+                            f"itemlog {session.room_id} running in-process (guild {log['guild']})"
+                        )
+                        continue
+                    except Exception:
+                        logger.exception(
+                            "Error starting in-process itemlog; falling back to the subprocess."
+                        )
+
                 env = os.environ.copy()
 
                 env["LOG_URL"] = log["log_url"]
@@ -2199,6 +2259,14 @@ class Archipelago(commands.GroupCog, group_name="archipelago"):
                     logger.error(f"ENV variables:")
                     for key in ["LOG_URL", "WEBHOOK_URL", "SESSION_COOKIE", "SPOILER_URL", "MSGHOOK_URL", "METAHOOK_URL"]:
                         logger.error(f"{key}: {env[key]}")
+
+    def cog_unload(self):
+        for guild_id, session in (self.ctx.extras.get("itemlog_sessions") or {}).items():
+            try:
+                session.stop()
+                logger.info(f"Stopped in-process itemlog {session.room_id} (guild {guild_id})")
+            except Exception:
+                logger.exception(f"Error stopping in-process itemlog for guild {guild_id}")
 
 
 async def setup(bot):

@@ -11,11 +11,13 @@ word2number~=1.1
 paho-mqtt~=2.1.0
 
 # Imported by the bot, previously missing from this file.
-flask
-flask-cors
 dateparser
 graphviz
 tabulate
+
+# HTTP API for the itemlog (replaces Flask). Already comes in via discord.py; listed here
+# because we import it directly (aiohttp is also used for the room WebSocket source).
+aiohttp>=3.9
 
 # discord.py imports the stdlib audioop module, which Python 3.13 removed.
 audioop-lts; python_version >= "3.13"
