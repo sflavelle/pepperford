@@ -1118,9 +1118,22 @@ class Location(dict):
         except TypeError:
             logger.debug("Nothing found for this location, likely")
             logger.info(f"locationsdb: adding {self.game}: {self.name} to the db")
+            # stamp the game's current datapackage checksum: a row without one made the
+            # datapackage import's "already imported?" count come back 0 forever
+            checksum = None
+            try:
+                cursor.execute(
+                    "SELECT datapackage_checksum FROM archipelago.item_classifications "
+                    "WHERE game = %s AND datapackage_checksum IS NOT NULL LIMIT 1;",
+                    (self.game,),
+                )
+                row = cursor.fetchone()
+                checksum = row[0] if row else None
+            except Exception:
+                checksum = None
             cursor.execute(
-                "INSERT INTO archipelago.game_locations VALUES (%s, %s, %s)",
-                (self.game, self.name, str(is_check)),
+                "INSERT INTO archipelago.game_locations (game, location, is_checkable, datapackage_checksum) VALUES (%s, %s, %s, %s)",
+                (self.game, self.name, str(is_check), checksum),
             )
         finally:
             sqlcon.commit()
@@ -2408,7 +2421,7 @@ def import_datapackage_from_checksum(
 
     for location in datapackage["location_name_groups"]["Everywhere"]:
         cursor.execute(
-            "INSERT INTO archipelago.game_locations (game, location, is_checkable, datapackage_checksum) VALUES (%s, %s, %s, %s) ON CONFLICT (game, location) DO UPDATE SET is_checkable = EXCLUDED.is_checkable;",
+            "INSERT INTO archipelago.game_locations (game, location, is_checkable, datapackage_checksum) VALUES (%s, %s, %s, %s) ON CONFLICT (game, location) DO UPDATE SET is_checkable = EXCLUDED.is_checkable, datapackage_checksum = EXCLUDED.datapackage_checksum;",
             (game, location, True, checksum),
         )
 
