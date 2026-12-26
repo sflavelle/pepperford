@@ -240,6 +240,9 @@ class ItemLogSession:
         self.ws_snapshot: Optional[dict] = None
         self.ws_json_types: dict = {}
         self.ws_bounces = 0
+        # id -> name maps from the room's datapackage (filled by the websocket, or by
+        # set_id_maps); {game: {"checksum", "items": {id: name}, "locations": {id: name}}}
+        self.id_maps: dict = {}
 
     # ------------------------------------------------------------------ classmethod
 
@@ -385,6 +388,23 @@ class ItemLogSession:
     # ------------------------------------------------------------------ methods (from module functions)
 
     # ------------------------------------------------------------------ websocket packets
+
+    def set_id_maps(self, maps: dict) -> None:
+        """Install the room's id -> name maps (item/location ids are per datapackage)."""
+        self.id_maps = maps
+        logger.info(
+            "ID maps set: "
+            + ", ".join(f"{g} ({len(m.get('items', {}))} items / {len(m.get('locations', {}))} locations)"
+                        for g, m in maps.items())
+        )
+
+    def resolve_item_id(self, game: str, item_id: int):
+        """Name for an item id in a game's datapackage (None if unknown)."""
+        return (self.id_maps.get(game, {}).get("items") or {}).get(item_id)
+
+    def resolve_location_id(self, game: str, location_id: int):
+        """Name for a location id in a game's datapackage (None if unknown)."""
+        return (self.id_maps.get(game, {}).get("locations") or {}).get(location_id)
 
     def handle_ws_packet(self, pkt: dict) -> None:
         """One packet from the room websocket (see cmds/ap_scripts/itemlog_ws.py).
@@ -2093,6 +2113,10 @@ class ItemLogSession:
             "seed": game.seed,
             "running": game.running,
             "websocket": self.ws.status() if self.ws is not None else None,
+            "id_maps": {
+                g: {"items": len(m.get("items") or {}), "locations": len(m.get("locations") or {})}
+                for g, m in (self.id_maps or {}).items()
+            },
             "start_timestamp": game.start_timestamp,
             "version_generator": game.version_generator,
             "version_server": game.version_server,

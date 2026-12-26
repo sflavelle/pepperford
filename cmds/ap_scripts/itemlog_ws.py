@@ -40,6 +40,7 @@ from collections import Counter
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, Callable, Iterable, Optional
+from urllib.parse import urlsplit
 
 import aiohttp
 
@@ -117,6 +118,10 @@ class RoomWebsocket:
         self.password = password
         self.secure = secure
         self.status_url = status_url or f"https://{hostname}/api/room_status/{room_id}"
+        # the webhost origin (scheme://host[:port]) for the datapackage API: same origin as
+        # the room_status call, which is not the room's websocket port
+        _parts = urlsplit(self.status_url)
+        self.web_origin = f"{_parts.scheme}://{_parts.netloc}" if _parts.netloc else None
         self.fixed_port = port
         self.reconnect_delay = reconnect_delay
         self.status_interval = status_interval
@@ -140,6 +145,10 @@ class RoomWebsocket:
         self.packets: Counter = Counter()
         self.last_packet_at: Optional[float] = None
         self.last_connect_error: Optional[str] = None
+        # in-memory id -> name maps, built from the room's datapackage checksums:
+        # {game: {"checksum": str, "items": {int: name}, "locations": {int: name}}}
+        self.id_maps: dict = {}
+        self._datapackages: dict = {}
 
     # ------------------------------------------------------------------ lifecycle
 
@@ -285,7 +294,7 @@ class RoomWebsocket:
             async for msg in ws:
                 if msg.type == aiohttp.WSMsgType.TEXT:
                     for pkt in decode_packets(msg.data):
-                        await self._handle_packet(ws, pkt, player)
+                        await self._handle_packet(ws, pkt, player, http)
                 elif msg.type == aiohttp.WSMsgType.ERROR:
                     logger.warning(f"[ws {self.room_id}] websocket error: {ws.exception()}")
                     break
@@ -293,7 +302,48 @@ class RoomWebsocket:
                     break
         logger.info(f"[ws {self.room_id}] websocket closed (code {ws.close_code})")
 
-    async def _handle_packet(self, ws, pkt: dict, player: str) -> None:
+    async def _build_id_maps(self, http: aiohttp.ClientSession, room_info: dict) -> None:
+        """id -> name maps for the room's games, from each game's datapackage.
+
+        RoomInfo carries datapackage_checksums per game; the same JSON the DB import
+        fetches is the authoritative name table for this room (ids are per datapackage,
+        and the flat DB columns are ambiguous for worlds that changed since).
+        """
+        checksums = room_info.get("datapackage_checksums") or {}
+        changed = False
+        for game, checksum in checksums.items():
+            if game in self.id_maps or not checksum:
+                continue
+            dp = self._datapackages.get(checksum)
+            if dp is None:
+                origin = self.web_origin or f"{'https' if self.secure else 'http'}://{self.hostname}"
+                url = f"{origin}/api/datapackage/{checksum}"
+                try:
+                    async with http.get(url, timeout=aiohttp.ClientTimeout(total=60)) as resp:
+                        if resp.status != 200:
+                            logger.warning(f"[ws {self.room_id}] datapackage {checksum} for {game}: HTTP {resp.status}")
+                            continue
+                        dp = await resp.json(content_type=None)
+                except Exception as e:
+                    logger.warning(f"[ws {self.room_id}] could not fetch datapackage {checksum} for {game}: {e}")
+                    continue
+                self._datapackages[checksum] = dp
+            self.id_maps[game] = {
+                "checksum": checksum,
+                "items": {int(i): n for n, i in (dp.get("item_name_to_id") or {}).items()},
+                "locations": {int(i): n for n, i in (dp.get("location_name_to_id") or {}).items()},
+            }
+            changed = True
+        if changed:
+            logger.info(
+                f"[ws {self.room_id}] ID maps loaded: "
+                + ", ".join(f"{g} ({len(m['items'])} items / {len(m['locations'])} locations)"
+                            for g, m in self.id_maps.items())
+            )
+            if self.session is not None:
+                self.session.set_id_maps(self.id_maps)
+
+    async def _handle_packet(self, ws, pkt: dict, player: str, http: aiohttp.ClientSession = None) -> None:
         cmd = pkt.get("cmd", "?")
         self.packets[cmd] += 1
         self.last_packet_at = time.time()
@@ -305,6 +355,8 @@ class RoomWebsocket:
                     f"[ws {self.room_id}] room has a password - add `password` to the itemlog entry"
                 )
             await ws.send_str(self.connect_payload(pkt, player))
+            if http is not None:
+                await self._build_id_maps(http, pkt)
             version = pkt.get("version") or {}
             logger.info(
                 f"[ws {self.room_id}] RoomInfo: seed {pkt.get('seed_name')}, "
