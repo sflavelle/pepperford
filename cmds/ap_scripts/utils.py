@@ -258,7 +258,9 @@ class Game(dict):
             logger.error(f"add_to_sphere: Item {item.name} has no location")
             return
         
-        if not item.location.is_checkable:
+        if item.location.is_checkable is False:
+            # is_checkable is None for every location unless a game handler (or the DB) says
+            # otherwise, so `not is_checkable` skipped everything and spheres stayed empty.
             logger.debug(f"Item {item.name} at location {item.location} is not checkable, skipping sphere assignment.")
             return
         
@@ -302,7 +304,9 @@ class Game(dict):
                 )
         
         # Add to global sphere
-        if location not in self.spheres[sphere]:
+        # (Location subclasses dict with no __eq__, so `location not in [...]` compared
+        # every Location as equal ({} == {}) and kept only the first per sphere)
+        if not any(l is location or l.name == location.name for l in self.spheres[sphere]):
             self.spheres[sphere].append(location)
             logger.debug(f"Added {item.name} to global sphere {sphere}")
         
@@ -310,7 +314,7 @@ class Game(dict):
         if location_owner.spheres.get(sphere) is None:
             location_owner.spheres[sphere] = []
         
-        if location not in location_owner.spheres[sphere]:
+        if not any(l is location or l.name == location.name for l in location_owner.spheres[sphere]):
             location_owner.spheres[sphere].append(location)
             logger.debug(f"Added {item.name} to {location_owner.name}'s sphere {sphere}")
 
