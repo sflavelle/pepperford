@@ -21,6 +21,7 @@ function bodies are unchanged except that state names are ``self.``-prefixed.
 """
 from __future__ import annotations
 
+import ast
 import fnmatch
 import json
 import logging
@@ -372,6 +373,7 @@ class ItemLogSession:
         parse_mode = "Seed Info"
         working_player = None
         current_sphere: int = None
+        sphere_item_count = 0
 
         regex_patterns = {
             "location": re.compile(r"^\s*(.+) \((.+?)\): (.+) \((.+?)\)$"),
