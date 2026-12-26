@@ -1824,29 +1824,6 @@ class ItemLogSession:
             logger.exception(f"Failed to refresh classifications: {e}")
             return f"Error refreshing classifications: {e}", 500
 
-    def get_checkable_locations(self, found: bool = False):
-        """``{game: {location_name: is_checkable}}`` - or ``[is_checked, is_checkable]``.
-
-        The pre-refactor code iterated ``player.locations`` and read
-        ``location.is_location_checkable``; neither exists any more, so both routes
-        raised AttributeError -> 500. Locations live on ``player.spoilers["locations"]``
-        (location name -> Item, with ``.location``) and the flag is
-        ``Location.is_checkable``.
-        """
-        locationtable = {}
-        for player_name, player in self.game.players.items():
-            table = locationtable.setdefault(player.game, {})
-            spoilers = getattr(player, "spoilers", None) or {}
-            for spoiler_item in (spoilers.get("locations") or {}).values():
-                location = getattr(spoiler_item, "location", None)
-                if location is None:
-                    continue
-                if found:
-                    table[location.name] = [location.is_checked, location.is_checkable]
-                else:
-                    table[location.name] = location.is_checkable
-        return locationtable
-
     def upload_data(self, slotname: str, data: Any = None):
         """Store tracked progress pushed by a player's client (e.g. Universal Tracker)."""
         logger.debug(f"Available players: {list(self.game.players.keys())}")

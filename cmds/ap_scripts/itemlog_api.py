@@ -141,9 +141,6 @@ class ItemLogApi:
         r.add_post("/upload_data/{slotname}", self._upload_data)
         r.add_get("/progress", self._progress)
         r.add_get("/progress/{player_name}", self._player_progress)
-        r.add_get("/locations/checkable", self._checkable)
-        r.add_get("/locations/checkable/", self._checkable)
-        r.add_get("/locations/checkable/found", self._checkable_found)
         r.add_get("/state", self._state)
         r.add_get("/health", self._health)
         return app
@@ -193,14 +190,6 @@ class ItemLogApi:
             self.session.get_player_progress, request.match_info["player_name"]
         )
         return json_response(data, status=status)
-
-    async def _checkable(self, request: web.Request) -> web.Response:
-        data = await asyncio.to_thread(self.session.get_checkable_locations, False)
-        return json_response(data)
-
-    async def _checkable_found(self, request: web.Request) -> web.Response:
-        data = await asyncio.to_thread(self.session.get_checkable_locations, True)
-        return json_response(data)
 
     async def _state(self, request: web.Request) -> web.Response:
         data = await asyncio.to_thread(self.session.get_state)
