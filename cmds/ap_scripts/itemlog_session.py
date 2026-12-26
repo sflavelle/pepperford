@@ -374,9 +374,12 @@ class ItemLogSession:
         working_player = None
         current_sphere: int = None
         sphere_item_count = 0
+        solo_mode = False  # single-player spoilers have no (player)/(receiver) annotations
 
         regex_patterns = {
             "location": re.compile(r"^\s*(.+) \((.+?)\): (.+) \((.+?)\)$"),
+            # single-player format: "Location: Item" (no player/receiver annotations)
+            "solo_location": re.compile(r"^\s*(.+?):\s*(.+)$"),
             "starting_item": re.compile(r"^\s*(.+) \((.+?)\)$"),
             "pokemon_locations": re.compile(r"^Wild Pokemon \((.+?)\):$"),
         }
@@ -455,6 +458,14 @@ class ItemLogSession:
 
                 working_player = line.strip().split(":", 1)[1].strip()
                 logger.info(f"Parsing settings for player {working_player}")
+            if not solo_mode and re.match(r"^Players:\s*1\s*$", line.strip()):
+                # One-player spoiler: no "Player N: name" blocks, and Locations / Spheres
+                # lines are written "Location: Item" without the (player)/(receiver) parts.
+                solo_mode = True
+                if len(self.game.players) == 1:
+                    working_player = next(iter(self.game.players))
+                parse_mode = "Players"
+                continue
             if line == "Locations:":
                 parse_mode = "Locations"
                 logger.info("Parsing multiworld locations")
@@ -462,6 +473,7 @@ class ItemLogSession:
             if line == "Starting Items:":
                 parse_mode = "Starting Items"
                 logger.info("Parsing starting items")
+                continue
             if line in [
                 "Entrances:",
                 "Medallions:",
@@ -603,8 +615,16 @@ class ItemLogSession:
                         logger.error(f"Error: {e}")
                         continue
                 case "Locations":
-                    if match := regex_patterns["location"].match(line):
-                        item_location, sender, item, receiver = match.groups()
+                    match = regex_patterns["location"].match(line) or (
+                        solo_mode and regex_patterns["solo_location"].match(line)
+                    )
+                    if match:
+                        groups = match.groups()
+                        if len(groups) == 4:
+                            item_location, sender, item, receiver = groups
+                        else:  # solo: "Location: Item" - the sole player is both sides
+                            item_location, item = groups[0].strip(), groups[1].strip()
+                            sender = receiver = working_player
                         item_location = item_location.lstrip()
                         ItemObject = self.game.get_or_create_item(
                             self.game.players[sender],
@@ -635,17 +655,23 @@ class ItemLogSession:
                             self.game.spoiler_log.update({sender: {}})
                         self.game.spoiler_log[sender].update({item_location: ItemObject})
                 case "Starting Items":
-                    if match := regex_patterns["starting_item"].match(line):
+                    match = regex_patterns["starting_item"].match(line)
+                    if match:
                         item, receiver = match.groups()
-                        ItemObj = self.game.get_or_create_item(
-                                "Archipelago",
-                                self.game.players[receiver],
-                                item,
-                                "Starting Items",
-                                received_timestamp=self.start_time,
-                        )
-                        self.game.players[receiver].inventory.append(ItemObj)
-                        self.game.add_to_sphere(ItemObj, 0, self.game.players[receiver])
+                    elif solo_mode and working_player:
+                        # solo spoilers list bare item names
+                        item, receiver = line.strip(), working_player
+                    else:
+                        continue
+                    ItemObj = self.game.get_or_create_item(
+                        "Archipelago",
+                        self.game.players[receiver],
+                        item,
+                        "Starting Items",
+                        received_timestamp=self.start_time,
+                    )
+                    self.game.players[receiver].inventory.append(ItemObj)
+                    self.game.add_to_sphere(ItemObj, 0, self.game.players[receiver])
                 case "Jigsaw Info":
                     try:
                         key, value_str = parse_line(line)
@@ -686,11 +712,24 @@ class ItemLogSession:
                     elif line == "}" or line == "Playthrough:":
                         continue # end of sphere/junk messages
                     # Sphere 0 is the starting inventory
-                    elif match := regex_patterns["location"].match(line):
-                        item_location, sender, item, receiver = match.groups()
+                    elif match := (
+                        regex_patterns["location"].match(line)
+                        or (solo_mode and regex_patterns["solo_location"].match(line))
+                    ):
+                        groups = match.groups()
+                        if len(groups) == 4:
+                            item_location, sender, item, receiver = groups
+                        else:  # solo: "Location: Item"
+                            item_location, item = groups[0].strip(), groups[1].strip()
+                            sender = receiver = working_player
                         item_location = item_location.lstrip()
                         s_player = self.game.get_player(sender)
                         r_player = self.game.get_player(receiver)
+                        if s_player is None or r_player is None:
+                            logger.warning(
+                                f"Skipping sphere {current_sphere} line with unknown player: {line}"
+                            )
+                            continue
                         item = self.game.get_or_create_item(s_player,r_player,item,item_location,get_only=True)
                         if item is not None:
                             sphere_item_count += 1
@@ -698,14 +737,21 @@ class ItemLogSession:
                         else:
                             logger.warning(f"Failed to find item for sphere {current_sphere}: {item} from {sender} to {receiver} at {item_location}")
                     elif match := regex_patterns["starting_item"].match(line):
-                        item, receiver = match.groups()
+                        item_name, receiver = match.groups()
                         r_player = self.game.get_player(receiver)
-                        item = self.game.get_or_create_item("Archipelago",r_player,item,"Starting Items",get_only=True)
-                        if item is not None:
+                        item = self.game.get_or_create_item(
+                            "Archipelago", r_player, item_name, "Starting Items", get_only=True
+                        )
+                        if item is not None and r_player is not None:
                             sphere_item_count += 1
                             self.game.add_to_sphere(item, current_sphere, r_player)
                         else:
-                            logger.warning(f"Failed to find item for sphere {current_sphere}: {item} from {sender} to {receiver} at {item_location}")
+                            # (the old message here named sender/item_location - locals of the
+                            # branch above - so a miss raised UnboundLocalError)
+                            logger.warning(
+                                f"Failed to find starting item for sphere {current_sphere}: "
+                                f"{item_name} for {receiver!r}"
+                            )
                     else:
                         logger.warning(f"Unrecognized line in sphere {current_sphere}: {line}")
                         continue
