@@ -46,6 +46,7 @@ import requests
 import yaml
 
 from cmds.ap_scripts.itemlog_api import ItemLogApi
+from cmds.ap_scripts.itemlog_ws import RoomWebsocket
 from cmds.ap_scripts.emitter import event_emitter
 from cmds.ap_scripts.game_handlers import (
     HandlerContext,
@@ -170,6 +171,10 @@ class ItemLogSession:
         serve_http: bool = True,
         api_token: Optional[str] = None,
         api_cors_origin: Optional[str] = None,
+        websocket: bool = True,
+        ws_player: Optional[str] = None,
+        ws_tags: Optional[Iterable[str]] = None,
+        ws_password: Optional[str] = None,
     ):
         if not log_url:
             raise ValueError("ItemLogSession needs a log_url (https://<host>/log/<room_id>)")
@@ -226,6 +231,16 @@ class ItemLogSession:
         self._threads: list[threading.Thread] = []
         self._subscribed = False
 
+        # live room websocket (cmds/ap_scripts/itemlog_ws.py). Opt-out with websocket=False.
+        self.websocket = websocket
+        self.ws_player = ws_player
+        self.ws_tags = list(ws_tags or ["Tracker"])
+        self.ws_password = ws_password
+        self.ws: Optional[RoomWebsocket] = None
+        self.ws_snapshot: Optional[dict] = None
+        self.ws_json_types: dict = {}
+        self.ws_bounces = 0
+
     # ------------------------------------------------------------------ classmethod
 
     @classmethod
@@ -241,6 +256,7 @@ class ItemLogSession:
         if cfg is None:
             cfg = load_config(config_path)
 
+        ws_player = ws_tags = ws_password = None
         # extra webhooks for this room, from config.yaml
         if (
             cfg is not None
@@ -254,6 +270,9 @@ class ItemLogSession:
                         webhook_urls.extend(log["webhooks"][1:])
                     if "msghooks" in log and len(log["msghooks"]) > 1:
                         msg_webhooks.extend(log["msghooks"][1:])
+                    ws_player = log.get("player")
+                    ws_tags = log.get("tags")
+                    ws_password = log.get("password")
                     break
 
         if not (bool(log_url) or bool(webhook_urls) or bool(session_cookie)):
@@ -276,6 +295,10 @@ class ItemLogSession:
             sqlcon=connect_db(cfg) if cfg else None,
             api_token=api_token,
             api_cors_origin=api_cfg.get("itemlog_api_cors_origin"),
+            websocket=api_cfg.get("itemlog_websocket", True),
+            ws_player=ws_player,
+            ws_tags=ws_tags,
+            ws_password=ws_password,
         )
         configure_logging(session)
         return session
@@ -307,11 +330,25 @@ class ItemLogSession:
             t = threading.Thread(target=target, name=name, daemon=True)
             t.start()
             self._threads.append(t)
+        if self.websocket and self.ws is None:
+            self.ws = RoomWebsocket(
+                self,
+                self.hostname,
+                self.room_id,
+                player=self.ws_player,
+                tags=self.ws_tags,
+                password=self.ws_password,
+                status_url=self.api_url,
+            )
+            self.ws.game_name = getattr(self.game, "game", None)
+            self.ws.start()
         return self
 
     def stop(self, timeout: float = 5.0) -> None:
         """Ask the loops to finish; wait briefly, then unhook from the emitter."""
         self._stop.set()
+        if self.ws is not None:
+            self.ws.stop(timeout=timeout)
         for t in self._threads:
             t.join(timeout=timeout)
         self._threads.clear()
@@ -346,6 +383,48 @@ class ItemLogSession:
         return False
 
     # ------------------------------------------------------------------ methods (from module functions)
+
+    # ------------------------------------------------------------------ websocket packets
+
+    def handle_ws_packet(self, pkt: dict) -> None:
+        """One packet from the room websocket (see cmds/ap_scripts/itemlog_ws.py).
+
+        Phase 1 is diagnostics only: the HTML log watcher still drives the game state,
+        so nothing here touches locations/inventory (and the same event can't be counted
+        twice). Once the shapes on a live room are confirmed, checked_locations and
+        PrintJSON events can be promoted to state updates.
+        """
+        cmd = pkt.get("cmd")
+        if cmd == "Connected":
+            checked = pkt.get("checked_locations") or []
+            missing = pkt.get("missing_locations") or []
+            self.ws_snapshot = {"checked": len(checked), "missing": len(missing)}
+            logger.info(
+                f"Websocket snapshot: {len(checked)} checked / {len(missing)} missing "
+                f"(team {pkt.get('team')}, slot {pkt.get('slot')})"
+            )
+        elif cmd == "RoomUpdate":
+            keys = sorted(k for k in pkt if k != "cmd")
+            if "checked_locations" in pkt:
+                logger.info(f"Websocket RoomUpdate: {len(pkt['checked_locations'])} checked locations")
+            else:
+                logger.debug(f"Websocket RoomUpdate: {keys}")
+        elif cmd == "PrintJSON":
+            ptype = pkt.get("type") or "?"
+            self.ws_json_types[ptype] = self.ws_json_types.get(ptype, 0) + 1
+            text = ""
+            for part in pkt.get("data") or []:
+                if part.get("text"):
+                    text = part["text"]
+                    break
+            logger.debug(f"Websocket PrintJSON[{ptype}]: {text[:140]}")
+        elif cmd == "Bounced":
+            self.ws_bounces += 1
+            logger.info(f"Websocket Bounced {pkt.get('tags')}: {str(pkt.get('data'))[:200]}")
+        elif cmd == "ConnectionRefused":
+            logger.error(f"Websocket connection refused: {pkt.get('errors')}")
+        else:
+            logger.debug(f"Websocket packet {cmd}: {json.dumps(pkt)[:200]}")
 
     # ------------------------------------------------------------------ local state file
     # last_line (and a few other bits) used to live only in archipelago.ap_all_rooms, which
@@ -2013,6 +2092,7 @@ class ItemLogSession:
             "room_id": game.room_id,
             "seed": game.seed,
             "running": game.running,
+            "websocket": self.ws.status() if self.ws is not None else None,
             "start_timestamp": game.start_timestamp,
             "version_generator": game.version_generator,
             "version_server": game.version_server,
