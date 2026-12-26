@@ -633,16 +633,22 @@ class Game(dict):
                 f"UPDATE {database} set {column} = %s WHERE room_id = %s",
                 (payload, self.room_id),
             )
+            if getattr(cursor, "rowcount", None) == 0:
+                logger.warning(
+                    f"Push to {database}.{column} matched no row for room {self.room_id} "
+                    "- the room is not registered in the database"
+                )
         except Exception as e:
             logger.error(f"Error pushing to database: {e}")
 
     def pulldb(self, cursor, database: str, column: str):
-        """Pull a value from the database for this game."""
+        """Pull a value from the database for this game (None if there is no row)."""
         try:
             cursor.execute(
                 f"SELECT {column} FROM {database} WHERE room_id = %s", (self.room_id,)
             )
-            return cursor.fetchone()[0]
+            row = cursor.fetchone()
+            return row[0] if row else None
         except Exception as e:
             logger.error(f"Error pulling from database: {e}")
             return None

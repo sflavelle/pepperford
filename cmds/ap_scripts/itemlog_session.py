@@ -347,6 +347,34 @@ class ItemLogSession:
 
     # ------------------------------------------------------------------ methods (from module functions)
 
+    # ------------------------------------------------------------------ local state file
+    # last_line (and a few other bits) used to live only in archipelago.ap_all_rooms, which
+    # needs the room row the bot creates for guild integration - a room without one never
+    # persisted anything (pushdb is an UPDATE that quietly matched 0 rows). Keep the
+    # itemlog's own progress on disk next to the rest of the per-room cache.
+
+    @property
+    def state_path(self) -> pathlib.Path:
+        return pathlib.Path(f".cache/{self.room_id}/state.json")
+
+    def load_state(self) -> dict:
+        try:
+            return json.loads(self.state_path.read_text(encoding="UTF-8"))
+        except (OSError, ValueError):
+            return {}
+
+    def save_state(self, **changes) -> None:
+        state = self.load_state()
+        state.update({k: v for k, v in changes.items() if v is not None})
+        state["updated"] = datetime.now(ZoneInfo("UTC")).isoformat(timespec="seconds")
+        try:
+            self.state_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = pathlib.Path(str(self.state_path) + ".tmp")
+            tmp.write_text(json.dumps(state, indent=1, default=str), encoding="UTF-8")
+            os.replace(tmp, self.state_path)
+        except OSError as e:
+            logger.warning(f"Could not write state file {self.state_path}: {e}")
+
     def goaled(self, player):
         return self.game.players[player].is_finished()
 
@@ -1319,6 +1347,7 @@ class ItemLogSession:
                     else:
                         seed_address_was = self.seed_address
                     self.seed_address = address
+                    self.save_state(seed_address=address)
                     logger.info(f"Seed URI has changed: {address}")
                     if not skip_msg:
                         with self.sqlcon.cursor() as cursor:
@@ -1340,6 +1369,8 @@ class ItemLogSession:
                             f"Failed to parse start time from timestamp: {timestamp}"
                         )
                     logger.info(f"Start time set to {self.start_time} (epoch)")
+                    if self.start_time is not None:
+                        self.save_state(start_time=self.start_time.isoformat())
 
                     # Update "Starting Items" timestamps
                     for player in self.game.players.values():
@@ -1599,14 +1630,28 @@ class ItemLogSession:
 
         logger.info("Parsing existing log lines before we start watching it...")
 
-        # Get the last line number we processed from the database
-        if not DEBUG:
+        # Get the last line number we processed: the local state file first (works
+        # without a DB row / DB connection), then the database, whichever is further on.
+        disk_state = self.load_state()
+        try:
+            last_line = max(last_line, int(disk_state.get("last_line") or 0))
+        except (TypeError, ValueError):
+            pass
+        if self.seed_address is None:
+            self.seed_address = disk_state.get("seed_address")
+        if self.start_time is None and disk_state.get("start_time"):
+            try:
+                self.start_time = datetime.fromisoformat(disk_state["start_time"])
+            except ValueError:
+                pass
+        if not DEBUG and self.sqlcon:
             with self.sqlcon.cursor() as cursor:
                 try:
-                    last_line = int(self.game.pulldb(cursor, "archipelago.ap_all_rooms", "last_line"))
+                    last_line = max(last_line, int(self.game.pulldb(cursor, "archipelago.ap_all_rooms", "last_line")))
                 except TypeError:
                     # Last Line probably hasn't been set yet; this room is new
                     pass
+        logger.info(f"Resuming from log line {last_line} (state file: {self.state_path})")
 
         self.process_new_log_lines(previous_lines[:last_line], True, line_offset=0)  # Read for hints etc
 
@@ -1722,14 +1767,16 @@ class ItemLogSession:
                         self.message_buffer.clear()
                         if len(current_lines) > last_line:
                             last_line = len(current_lines)
-                            with self.sqlcon.cursor() as cursor:
-                                self.game.pushdb(
-                                    cursor,
-                                    "archipelago.ap_all_rooms",
-                                    "last_line",
-                                    len(current_lines),
-                                )
-                                self.sqlcon.commit()
+                            self.save_state(last_line=last_line)
+                            if self.sqlcon:
+                                with self.sqlcon.cursor() as cursor:
+                                    self.game.pushdb(
+                                        cursor,
+                                        "archipelago.ap_all_rooms",
+                                        "last_line",
+                                        len(current_lines),
+                                    )
+                                    self.sqlcon.commit()
                     except requests.RequestException as e:
                         pass
 
@@ -1760,6 +1807,7 @@ class ItemLogSession:
             ):
                 # If we have no messages to send but the log has updated, sync last_line anyway
                 last_line = len(current_lines)
+                self.save_state(last_line=last_line)
 
             # Check if all players have finished
             if (
@@ -2010,6 +2058,7 @@ class ItemLogSession:
             )
         port = self.http.start_in_thread()
         self.api_port = port
+        self.save_state(flask_port=port)
         # The DB column and the bot's existing code call this flask_port; keep the name.
         if self.sqlcon and not getattr(self, "_port_pushed", False):
             try:
