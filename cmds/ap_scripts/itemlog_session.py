@@ -83,6 +83,8 @@ INTERVAL = 60
 MAX_MSG_LENGTH = 2000
 # How long to wait for items in a release/collect buffer
 RELEASE_DELTA = timedelta(seconds=2)
+# How long websocket item-send lines are batched before being processed (and posted as one)
+WS_ITEM_BATCH_INTERVAL = 3.0
 
 # Timezones for timestamp parsing
 timezones = {
@@ -243,6 +245,12 @@ class ItemLogSession:
         self.ws_checked: dict = {}  # player name -> set of location ids the WS says are checked
         self._ws_players: dict = {}  # slot -> player name (from the Connected packet)
         self._ws_me: Optional[str] = None  # the player we are attached to (our slot)
+        self._ws_team: Optional[int] = None
+        self._chat_seen: dict = {}  # (sender, message) -> when sent via the websocket
+        self._ws_item_lines: list[str] = []  # ItemSend lines waiting for the batch window
+        self._ws_item_since: Optional[float] = None
+        self._ws_line_lock = threading.Lock()
+        self._ws_process_lock = threading.RLock()
         # id -> name maps from the room's datapackage (filled by the websocket, or by
         # set_id_maps); {game: {"checksum", "items": {id: name}, "locations": {id: name}}}
         self.id_maps: dict = {}
@@ -332,6 +340,7 @@ class ItemLogSession:
             (self.process_releases, f"itemlog-releases-{self.room_id}"),
             (self.process_collects, f"itemlog-collects-{self.room_id}"),
             (lambda: self.watch_log(self.log_url, self.interval), f"itemlog-watch-{self.room_id}"),
+            (self._ws_flush_loop, f"itemlog-wsflush-{self.room_id}"),
         ):
             t = threading.Thread(target=target, name=name, daemon=True)
             t.start()
@@ -425,6 +434,7 @@ class ItemLogSession:
             self._ws_players = {
                 p.get("slot"): p.get("name") or p.get("alias") for p in (pkt.get("players") or [])
             }
+            self._ws_team = pkt.get("team")
             name = self._ws_players.get(pkt.get("slot"))
             self._ws_me = name or self._ws_me
             if name:
@@ -461,16 +471,17 @@ class ItemLogSession:
                     text = part["text"]
                     break
             if ptype == "ItemSend":
-                item_info = pkt.get("item") or {}
-                rname = self._ws_players.get(pkt.get("receiving"))
-                rplayer = self.game.players.get(rname) if rname else None
-                rgame = getattr(rplayer, "game", None)
-                logger.debug(
-                    f"Websocket ItemSend: {self.resolve_location_id(rgame, item_info.get('location')) or item_info.get('location')} "
-                    f"-> {rname or pkt.get('receiving')}'s "
-                    f"{self.resolve_item_id(rgame, item_info.get('item')) or item_info.get('item')} "
-                    f"(flags {item_info.get('flags')})"
-                )
+                # item sends are batched (~3s) so a burst becomes one message; the
+                # parsed line runs the same branch the HTML log line would
+                line = self._ws_item_send_line(pkt)
+                if line is not None:
+                    with self._ws_line_lock:
+                        self._ws_item_lines.append(line)
+                        if self._ws_item_since is None:
+                            self._ws_item_since = time.time()
+            elif ptype in ("Chat", "Goal", "Release", "Collect", "Join", "Part") and text:
+                # chat and goals stay live; releases also open the release buffer
+                self._process_ws_lines([self._ws_line(f"Notice (all): {text}")])
             else:
                 logger.debug(f"Websocket PrintJSON[{ptype}]: {text[:140]}")
         elif cmd == "Bounced":
@@ -1472,6 +1483,7 @@ class ItemLogSession:
                 timestamp, sender = match.groups()
                 if sender not in self.game.players:
                     self.game.players[sender] = {"goaled": True}
+                was_goaled = bool(getattr(self.game.players[sender], "goaled", False))
                 self.game.players[sender].goaled = True
                 self.game.players[sender].finished_percentage = self.game.players[
                     sender
@@ -1485,13 +1497,14 @@ class ItemLogSession:
                     message += (
                         f"\n**Wow!** {sender} 100%ed their game before finishing, too!"
                     )
-                if not skip_msg:
+                if not skip_msg and not was_goaled:
                     logger.info(f"{sender} has finished their game.")
                     self.message_buffer.append(message)
             elif match := regex_patterns["releases"].match(line):
                 timestamp, sender = match.groups()
+                was_released = bool(getattr(self.game.players[sender], "released", False))
                 self.game.players[sender].released = True
-                if not skip_msg:
+                if not skip_msg and not was_released:
                     logging.info(f"{sender} has released their remaining items.")
                     self.release_buffer[sender] = {
                         "timestamp": self.parse_to_datetime(timestamp),
@@ -1499,8 +1512,9 @@ class ItemLogSession:
                     }
             elif match := regex_patterns["collects"].match(line):
                 timestamp, receiver = match.groups()
+                was_collected = bool(getattr(self.game.players[receiver], "collected", False))
                 self.game.players[receiver].collected = True
-                if not skip_msg:
+                if not skip_msg and not was_collected:
                     logging.info(f"{receiver} has collected their remaining items.")
                     self.collect_buffer[receiver] = {
                         "timestamp": self.parse_to_datetime(timestamp),
@@ -1560,6 +1574,11 @@ class ItemLogSession:
                     if message.startswith("!"):
                         continue  # don't send commands
                     else:
+                        chat_key = (sender, message)
+                        now = time.time()
+                        if now - self._chat_seen.get(chat_key, 0) < 300:
+                            continue  # already sent via the websocket just now
+                        self._chat_seen[chat_key] = now
                         if not skip_msg and sender in self.game.players:
                             logger.info(f"[CHAT] {sender}: {message}")
                             self.send_chat(sender, message)
@@ -1776,6 +1795,132 @@ class ItemLogSession:
     def handle_sphere_message(self, message):
         self.message_buffer.append(message)
 
+    def _flush_message_buffer(self) -> bool:
+        """Post message_buffer to the log webhook (joined; chunked on MAX_MSG_LENGTH).
+
+        Returns True when the buffer was sent and cleared, False when the send failed.
+        """
+        if not self.message_buffer:
+            return True
+        all_messages = "\n".join(self.message_buffer)
+        try:
+            if len(all_messages) > MAX_MSG_LENGTH:
+                logger.warning(
+                    f"Message buffer exceeded {MAX_MSG_LENGTH} characters, splitting into chunks."
+                )
+                chunks = []
+                current_chunk = ""
+                for msg in self.message_buffer:
+                    if (
+                        len(current_chunk)
+                        + len(msg)
+                        + (1 if current_chunk else 0)
+                        > MAX_MSG_LENGTH
+                    ):
+                        if current_chunk:
+                            chunks.append(current_chunk)
+                        current_chunk = msg
+                    else:
+                        if current_chunk:
+                            current_chunk += "\n" + msg
+                        else:
+                            current_chunk = msg
+                if current_chunk:
+                    chunks.append(current_chunk)
+                for i, chunk in enumerate(chunks):
+                    self.send_log(chunk)
+                    logger.debug(f"sent chunk {i + 1}/{len(chunks)} ({len(chunk)} chars) to webhook")
+                    if i < len(chunks) - 1:
+                        time.sleep(2)
+            else:
+                self.send_log(all_messages)
+                logger.debug(
+                    f"sent {len(self.message_buffer)} messages ({len(all_messages)} chars) to webhook"
+                )
+        except requests.RequestException:
+            return False
+        self.message_buffer.clear()
+        return True
+
+    def _flush_release_collect_buffers(self) -> None:
+        """Send release / collect summaries whose RELEASE_DELTA window has passed."""
+        if len(self.release_buffer) > 0:
+            if any(
+                datetime.now(ZoneInfo("UTC")).astimezone() - self.release_buffer[sender]["timestamp"] > RELEASE_DELTA
+                for sender in self.release_buffer.keys()
+            ):
+                logger.info("Release buffer period has already passed, sending.")
+                self.send_release_messages()
+
+        if len(self.collect_buffer) > 0:
+            if any(
+                datetime.now(ZoneInfo("UTC")).astimezone() - self.collect_buffer[sender]["timestamp"] > RELEASE_DELTA
+                for sender in self.collect_buffer.keys()
+            ):
+                logger.info("Collect buffer period has already passed, sending.")
+                self.send_collection_messages()
+
+    # ------------------------------------------------------------------ websocket -> log lines
+
+    def _ws_line(self, text: str) -> str:
+        """A room-log-shaped line: "[<utc timestamp>]: <text>" (like the log page)."""
+        ts = datetime.now(ZoneInfo("UTC")).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+        return f"[{ts}]: {text}"
+
+    def _ws_item_send_line(self, pkt: dict) -> Optional[str]:
+        """Rebuild the room's "sent" log line for an ItemSend PrintJSON packet."""
+        item_info = pkt.get("item") or {}
+        sender = self._ws_players.get(item_info.get("player"))
+        receiver = self._ws_players.get(pkt.get("receiving"))
+        if not sender or not receiver:
+            return None
+        s_player = self.game.players.get(sender)
+        r_player = self.game.players.get(receiver)
+        iname = self.resolve_item_id(getattr(r_player, "game", None), item_info.get("item"))
+        lname = self.resolve_location_id(getattr(s_player, "game", None), item_info.get("location"))
+        if not iname or not lname:
+            logger.debug(
+                f"Websocket ItemSend ids could not be resolved (item {item_info.get('item')}, "
+                f"location {item_info.get('location')}) - leaving it to the log poll"
+            )
+            return None
+        team = (self._ws_team or 0) + 1
+        return self._ws_line(f"(Team #{team}) {sender} sent {iname} to {receiver} ({lname})")
+
+    def _process_ws_lines(self, lines: list[str]) -> None:
+        """Feed lines derived from websocket packets through the normal log parser."""
+        if not lines:
+            return
+        with self._ws_process_lock:
+            self.process_new_log_lines(lines)
+            self._flush_message_buffer()
+
+    def _ws_flush_loop(self) -> None:
+        """Timer for item-send batching and release/collect summary flushes."""
+        while not self._stop.wait(0.5):
+            self._ws_tick()
+        self._ws_tick(final=True)
+
+    def _ws_tick(self, final: bool = False) -> None:
+        lines: Optional[list[str]] = None
+        with self._ws_line_lock:
+            if self._ws_item_lines:
+                due = (
+                    final
+                    or bool(self.release_buffer)
+                    or bool(self.collect_buffer)
+                    or (self._ws_item_since is not None
+                        and time.time() - self._ws_item_since >= WS_ITEM_BATCH_INTERVAL)
+                )
+                if due:
+                    lines = list(self._ws_item_lines)
+                    self._ws_item_lines.clear()
+                    self._ws_item_since = None
+        if lines:
+            self._process_ws_lines(lines)
+        with self._ws_process_lock:
+            self._flush_release_collect_buffers()
+
     def watch_log(self, url, interval):
 
         last_line = 0
@@ -1904,85 +2049,22 @@ class ItemLogSession:
                 if len(new_lines) > 0:
                     self.process_new_log_lines(new_lines, line_offset=last_line)
                     tracker_sleep_count += 1
-                if self.message_buffer:
-                    try:
-                        # Join all messages with newlines
-                        all_messages = "\n".join(self.message_buffer)
-                        if len(all_messages) > MAX_MSG_LENGTH:
-                            logger.warning(
-                                f"Message buffer exceeded {MAX_MSG_LENGTH} characters, splitting into chunks."
-                            )
-                            # Split into chunks not exceeding MAX_MSG_LENGTH
-                            chunks = []
-                            current_chunk = ""
-                            for msg in self.message_buffer:
-                                # +1 for the newline if not first message
-                                if (
-                                    len(current_chunk)
-                                    + len(msg)
-                                    + (1 if current_chunk else 0)
-                                    > MAX_MSG_LENGTH
-                                ):
-                                    if current_chunk:
-                                        chunks.append(current_chunk)
-                                    current_chunk = msg
-                                else:
-                                    if current_chunk:
-                                        current_chunk += "\n" + msg
-                                    else:
-                                        current_chunk = msg
-                            if current_chunk:
-                                chunks.append(current_chunk)
-                            # Send each chunk, waiting 2 seconds between
-                            for i, chunk in enumerate(chunks):
-                                self.send_log(chunk)
-                                logger.debug(
-                                    f"sent chunk {i + 1}/{len(chunks)} ({len(chunk)} chars) to webhook"
+                if self.message_buffer and self._flush_message_buffer():
+                    # sync last_line if the messages went out
+                    if len(current_lines) > last_line:
+                        last_line = len(current_lines)
+                        self.save_state(last_line=last_line)
+                        if self.sqlcon:
+                            with self.sqlcon.cursor() as cursor:
+                                self.game.pushdb(
+                                    cursor,
+                                    "archipelago.ap_all_rooms",
+                                    "last_line",
+                                    len(current_lines),
                                 )
-                                if i < len(chunks) - 1:
-                                    time.sleep(2)
-                        else:
-                            self.send_log(all_messages)
-                            logger.debug(
-                                f"sent {len(self.message_buffer)} messages ({len(all_messages)} chars) to webhook"
-                            )
+                                self.sqlcon.commit()
 
-                        # Clear the buffer and sync last_line if successful
-                        self.message_buffer.clear()
-                        if len(current_lines) > last_line:
-                            last_line = len(current_lines)
-                            self.save_state(last_line=last_line)
-                            if self.sqlcon:
-                                with self.sqlcon.cursor() as cursor:
-                                    self.game.pushdb(
-                                        cursor,
-                                        "archipelago.ap_all_rooms",
-                                        "last_line",
-                                        len(current_lines),
-                                    )
-                                    self.sqlcon.commit()
-                    except requests.RequestException as e:
-                        pass
-
-            if len(self.release_buffer) > 0:
-                if any(
-                    datetime.now(ZoneInfo("UTC")).astimezone()
-                    - self.release_buffer[sender]["timestamp"]
-                    > RELEASE_DELTA
-                    for sender in self.release_buffer.keys()
-                ):
-                    logger.info(f"Release buffer period has already passed, sending.")
-                    self.send_release_messages()
-
-            if len(self.collect_buffer) > 0:
-                if any(
-                    datetime.now(ZoneInfo("UTC")).astimezone()
-                    - self.collect_buffer[sender]["timestamp"]
-                    > RELEASE_DELTA
-                    for sender in self.collect_buffer.keys()
-                ):
-                    logger.info(f"Collect buffer period has already passed, sending.")
-                    self.send_collection_messages()
+            self._flush_release_collect_buffers()
 
             if (
                 len(self.message_buffer) == 0
