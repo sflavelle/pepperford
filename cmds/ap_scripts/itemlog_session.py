@@ -1826,10 +1826,18 @@ class ItemLogSession:
         """Post message_buffer to the log webhook (joined; chunked on MAX_MSG_LENGTH).
 
         Returns True when the buffer was sent and cleared, False when the send failed.
+        The buffer is snapshotted and cleared under the process lock: the log poll thread and
+        the websocket flush thread both call this, and without the lock both could send the
+        same buffered message twice (seen once on a solo TUNIC run).
         """
         if not self.message_buffer:
             return True
-        all_messages = "\n".join(self.message_buffer)
+        with self._ws_process_lock:
+            if not self.message_buffer:
+                return True
+            messages = list(self.message_buffer)
+            self.message_buffer.clear()
+        all_messages = "\n".join(messages)
         try:
             if len(all_messages) > MAX_MSG_LENGTH:
                 logger.warning(
@@ -1837,7 +1845,7 @@ class ItemLogSession:
                 )
                 chunks = []
                 current_chunk = ""
-                for msg in self.message_buffer:
+                for msg in messages:
                     if (
                         len(current_chunk)
                         + len(msg)
@@ -1862,11 +1870,12 @@ class ItemLogSession:
             else:
                 self.send_log(all_messages)
                 logger.debug(
-                    f"sent {len(self.message_buffer)} messages ({len(all_messages)} chars) to webhook"
+                    f"sent {len(messages)} messages ({len(all_messages)} chars) to webhook"
                 )
         except requests.RequestException:
+            with self._ws_process_lock:
+                self.message_buffer[:0] = messages  # put them back at the front for a retry
             return False
-        self.message_buffer.clear()
         return True
 
     def _flush_release_collect_buffers(self) -> None:
@@ -2074,7 +2083,10 @@ class ItemLogSession:
             elif len(current_lines) > last_line:
                 new_lines = current_lines[last_line:]
                 if len(new_lines) > 0:
-                    self.process_new_log_lines(new_lines, line_offset=last_line)
+                    # same lock as the websocket path: both threads run process_new_log_lines
+                    # and must not look at Item.found at the same time
+                    with self._ws_process_lock:
+                        self.process_new_log_lines(new_lines, line_offset=last_line)
                     tracker_sleep_count += 1
                 if self.message_buffer and self._flush_message_buffer():
                     # sync last_line if the messages went out
@@ -2091,7 +2103,8 @@ class ItemLogSession:
                                 )
                                 self.sqlcon.commit()
 
-            self._flush_release_collect_buffers()
+            with self._ws_process_lock:
+                self._flush_release_collect_buffers()
 
             if (
                 len(self.message_buffer) == 0
@@ -2140,14 +2153,16 @@ class ItemLogSession:
 
         while not self._stop.wait(10):
             while len(self.release_buffer) > 0 and not self._stop.wait(self.interval):
-                self.send_release_messages()
+                with self._ws_process_lock:
+                    self.send_release_messages()
 
     def process_collects(self):
         logger.info("Watching for collects.")
 
         while not self._stop.wait(10):
             while len(self.collect_buffer) > 0 and not self._stop.wait(self.interval):
-                self.send_collection_messages()
+                with self._ws_process_lock:
+                    self.send_collection_messages()
 
     def safe_globals(self):
         # Only show non-private, non-callable session attributes
