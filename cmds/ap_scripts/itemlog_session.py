@@ -240,6 +240,9 @@ class ItemLogSession:
         self.ws_snapshot: Optional[dict] = None
         self.ws_json_types: dict = {}
         self.ws_bounces = 0
+        self.ws_checked: dict = {}  # player name -> set of location ids the WS says are checked
+        self._ws_players: dict = {}  # slot -> player name (from the Connected packet)
+        self._ws_me: Optional[str] = None  # the player we are attached to (our slot)
         # id -> name maps from the room's datapackage (filled by the websocket, or by
         # set_id_maps); {game: {"checksum", "items": {id: name}, "locations": {id: name}}}
         self.id_maps: dict = {}
@@ -409,25 +412,45 @@ class ItemLogSession:
     def handle_ws_packet(self, pkt: dict) -> None:
         """One packet from the room websocket (see cmds/ap_scripts/itemlog_ws.py).
 
-        Phase 1 is diagnostics only: the HTML log watcher still drives the game state,
-        so nothing here touches locations/inventory (and the same event can't be counted
-        twice). Once the shapes on a live room are confirmed, checked_locations and
-        PrintJSON events can be promoted to state updates.
+        Phase 2: checked_locations from Connected/RoomUpdate are applied to the game state
+        (location.is_checked only - Item.found, inventory and the announcement messages
+        stay with the HTML log parser, whose `if Item.found: continue` guard would skip
+        them if we marked items found here). Everything else is logged/counted.
         """
         cmd = pkt.get("cmd")
         if cmd == "Connected":
             checked = pkt.get("checked_locations") or []
             missing = pkt.get("missing_locations") or []
             self.ws_snapshot = {"checked": len(checked), "missing": len(missing)}
+            self._ws_players = {
+                p.get("slot"): p.get("name") or p.get("alias") for p in (pkt.get("players") or [])
+            }
+            name = self._ws_players.get(pkt.get("slot"))
+            self._ws_me = name or self._ws_me
+            if name:
+                self.ws_checked[name] = {int(i) for i in checked}
+                self._apply_ws_checked(name)
             logger.info(
                 f"Websocket snapshot: {len(checked)} checked / {len(missing)} missing "
-                f"(team {pkt.get('team')}, slot {pkt.get('slot')})"
+                f"(team {pkt.get('team')}, slot {pkt.get('slot')}, player {name})"
             )
         elif cmd == "RoomUpdate":
-            keys = sorted(k for k in pkt if k != "cmd")
             if "checked_locations" in pkt:
-                logger.info(f"Websocket RoomUpdate: {len(pkt['checked_locations'])} checked locations")
+                # after a check this is the delta; update_checked_locations (release/collect)
+                # sends the full list - union is right for both, as CommonClient does
+                ids = {int(i) for i in pkt.get("checked_locations") or []}
+                name = self._ws_me
+                if name is None and len(self._ws_players) == 1:
+                    name = next(iter(self._ws_players.values()))
+                if name:
+                    bucket = self.ws_checked.setdefault(name, set())
+                    new = ids - bucket
+                    bucket |= ids
+                    if new:
+                        logger.info(f"Websocket RoomUpdate: {len(new)} new check(s) for {name}")
+                        self._apply_ws_checked(name)
             else:
+                keys = sorted(k for k in pkt if k != "cmd")
                 logger.debug(f"Websocket RoomUpdate: {keys}")
         elif cmd == "PrintJSON":
             ptype = pkt.get("type") or "?"
@@ -437,7 +460,19 @@ class ItemLogSession:
                 if part.get("text"):
                     text = part["text"]
                     break
-            logger.debug(f"Websocket PrintJSON[{ptype}]: {text[:140]}")
+            if ptype == "ItemSend":
+                item_info = pkt.get("item") or {}
+                rname = self._ws_players.get(pkt.get("receiving"))
+                rplayer = self.game.players.get(rname) if rname else None
+                rgame = getattr(rplayer, "game", None)
+                logger.debug(
+                    f"Websocket ItemSend: {self.resolve_location_id(rgame, item_info.get('location')) or item_info.get('location')} "
+                    f"-> {rname or pkt.get('receiving')}'s "
+                    f"{self.resolve_item_id(rgame, item_info.get('item')) or item_info.get('item')} "
+                    f"(flags {item_info.get('flags')})"
+                )
+            else:
+                logger.debug(f"Websocket PrintJSON[{ptype}]: {text[:140]}")
         elif cmd == "Bounced":
             self.ws_bounces += 1
             logger.info(f"Websocket Bounced {pkt.get('tags')}: {str(pkt.get('data'))[:200]}")
@@ -445,6 +480,42 @@ class ItemLogSession:
             logger.error(f"Websocket connection refused: {pkt.get('errors')}")
         else:
             logger.debug(f"Websocket packet {cmd}: {json.dumps(pkt)[:200]}")
+
+    def _apply_ws_checked(self, player_name: str) -> None:
+        """Mark locations the websocket reports as checked (id -> name via id_maps).
+
+        Sets `location.is_checked` on the spoiler's Item objects and refreshes the counts;
+        idempotent, and the log parser's own path (Item.found / collect_item) is untouched.
+        """
+        ids = self.ws_checked.get(player_name) or set()
+        player = self.game.players.get(player_name)
+        if not ids or player is None:
+            return
+        id_map = (self.id_maps.get(getattr(player, "game", None)) or {}).get("locations") or {}
+        spoiler = self.game.spoiler_log.get(player_name) or {}
+        changed = 0
+        unknown = 0
+        for lid in ids:
+            name = id_map.get(lid)
+            if name is None:
+                unknown += 1
+                continue
+            item = spoiler.get(name)
+            if item is None:
+                continue
+            loc = getattr(item, "location", None)
+            if loc is not None and loc.is_checked is not True:
+                loc.is_checked = True
+                changed += 1
+        if changed:
+            player.update_locations(self.game)
+            self.game.update_locations()
+            logger.info(
+                f"Websocket marked {changed} location check(s) for {player_name} "
+                f"({player.collected_locations}/{player.total_locations})"
+            )
+        if unknown:
+            logger.debug(f"Websocket: {unknown} checked id(s) not in the {getattr(player, 'game', None)} id map")
 
     # ------------------------------------------------------------------ local state file
     # last_line (and a few other bits) used to live only in archipelago.ap_all_rooms, which
@@ -978,6 +1049,10 @@ class ItemLogSession:
                 default=None,
             )
 
+        # checks the websocket reported before the spoiler log was parsed
+        for _ws_name in list(self.ws_checked):
+            self._apply_ws_checked(_ws_name)
+
         logger.info("Done parsing the spoiler log")
 
     def process_new_log_lines(self, new_lines, skip_msg: bool = False, line_offset: int = 0):
@@ -1495,29 +1570,39 @@ class ItemLogSession:
                 timestamp = self.parse_to_datetime(timestamp)
 
                 try:
-                    tags_str = tags
-                    tags = ast.literal_eval(tags_str)
-                    self.game.players[player].tags = tags
-                except json.JSONDecodeError:
-                    logger.error(f"Failed to parse player tags. {player}: {tags_str}")
-                    tags = tags_str
-                if not skip_msg and verb == "playing":
-                    logger.info(f"{player} ({playergame}) is online.")
-                    self.game.players[player].set_online(True, timestamp)
-                if "Tracker" in tags or verb == "tracking":
+                    tags = ast.literal_eval(tags)
+                except (json.JSONDecodeError, ValueError, SyntaxError):
+                    logger.error(f"Failed to parse player tags. {player}: {tags!r}")
+                if verb == "playing":
+                    # only the real client owns the tag list / the online flag: our own
+                    # Tracker websocket joins (and other observers) must not touch either
+                    if isinstance(tags, list):
+                        self.game.players[player].tags = tags
                     if not skip_msg:
-                        # pass
+                        logger.info(f"{player} ({playergame}) is online.")
+                        self.game.players[player].set_online(True, timestamp)
+                elif verb == "tracking" or (isinstance(tags, list) and "Tracker" in tags):
+                    if not skip_msg:
                         logger.info(f"{player} is checking what is in logic.")
-                    #     message_buffer.append(message)
 
             elif match := regex_patterns["parts"].match(line):
                 timestamp, player, version, tags = match.groups()
 
                 timestamp = self.parse_to_datetime(timestamp)
 
-                if not skip_msg:
-                    logger.info(f"{player} is offline.")
-                self.game.players[player].set_online(False, timestamp)
+                try:
+                    tag_list = ast.literal_eval(tags)
+                except (json.JSONDecodeError, ValueError, SyntaxError):
+                    tag_list = []
+                if isinstance(tag_list, list) and any(
+                    t in tag_list for t in ("Tracker", "TextOnly", "HintGame")
+                ):
+                    # an observer connection left; the player's real client may still be up
+                    logger.debug(f"{player} observer ({tag_list}) left - online flag left alone")
+                else:
+                    if not skip_msg:
+                        logger.info(f"{player} is offline.")
+                    self.game.players[player].set_online(False, timestamp)
 
             else:
                 # Unmatched lines
@@ -2117,6 +2202,7 @@ class ItemLogSession:
                 g: {"items": len(m.get("items") or {}), "locations": len(m.get("locations") or {})}
                 for g, m in (self.id_maps or {}).items()
             },
+            "ws_checked": {n: len(ids) for n, ids in (self.ws_checked or {}).items()},
             "start_timestamp": game.start_timestamp,
             "version_generator": game.version_generator,
             "version_server": game.version_server,
